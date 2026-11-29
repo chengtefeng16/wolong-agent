@@ -182,9 +182,21 @@ function mapIndexItemToCustomer(item, conversation, index) {
   }
 }
 
+// ── Muse API Key ──
+// 登录成功后后端把 key 下发给前端，存 sessionStorage（关闭标签页即失效）。
+// 所有 /api/* 请求经 apiFetch 发出时自动带上 X-Muse-Key；代码里不写任何 key 值。
+function apiFetch(url, options = {}) {
+  const key = sessionStorage.getItem('wolong_muse_key') || ''
+  const headers = { ...(options.headers || {}) }
+  if (url.startsWith('/api/') && key) {
+    headers['X-Muse-Key'] = key
+  }
+  return fetch(url, { ...options, headers })
+}
+
 async function fetchJson(url, fallback = null) {
   try {
-    const response = await fetch(`${url}?t=${Date.now()}`)
+    const response = await apiFetch(`${url}?t=${Date.now()}`)
     if (!response.ok) return fallback
     return await response.json()
   } catch (err) {
@@ -398,6 +410,10 @@ function LoginPage({ onLogin }) {
       const data = await resp.json()
       if (data.success) {
         localStorage.setItem('wolong_auth', JSON.stringify(data.user))
+        // 后端下发的 Muse API Key 仅存 sessionStorage，供后续 /api/* 调用带上
+        if (data.api_key) {
+          sessionStorage.setItem('wolong_muse_key', data.api_key)
+        }
         onLogin(data.user)
       } else {
         setError(data.error || '登录失败')
@@ -486,7 +502,7 @@ export default function App() {
   if (!currentUser) {
     return <LoginPage onLogin={user => { localStorage.setItem('wolong_auth', JSON.stringify(user)); setCurrentUser(user) }} />
   }
-  return <MainApp currentUser={currentUser} onLogout={() => { localStorage.removeItem('wolong_auth'); setCurrentUser(null) }} />
+  return <MainApp currentUser={currentUser} onLogout={() => { localStorage.removeItem('wolong_auth'); sessionStorage.removeItem('wolong_muse_key'); setCurrentUser(null) }} />
 }
 
 function MainApp({ currentUser, onLogout }) {
@@ -724,7 +740,7 @@ function MainApp({ currentUser, onLogout }) {
     setPendingError(prev => ({ ...prev, [phone]: null }))
     try {
       const finalText = action === 'send' ? (pendingEdits[phone] ?? '') : ''
-      const res = await fetch('/api/pending_reply/resolve', {
+      const res = await apiFetch('/api/pending_reply/resolve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone, action, final_text: finalText }),
@@ -830,7 +846,7 @@ function MainApp({ currentUser, onLogout }) {
         fetchJson('/runtime/views/h5_dashboard_whatsapp.json', { customers: [] }),
         fetchJson('/runtime/views/h5_dashboard_facebook.json', { customers: [] }),
         fetchJson('/runtime/views/h5_dashboard_facebook_feed.json', { customers: [] }),
-        fetch('/api/reactivation/list').then(r => r.ok ? r.json() : { results: [] }).catch(() => ({ results: [] })),
+        apiFetch('/api/reactivation/list').then(r => r.ok ? r.json() : { results: [] }).catch(() => ({ results: [] })),
       ])
       if (disposed) return
       const waCusts = (wa?.customers || []).map(c => ({ ...c, _source: 'WhatsApp' }))
@@ -916,7 +932,7 @@ function MainApp({ currentUser, onLogout }) {
       : [...current.tags, tag]
     const updated = { ...current, tags }
     setCustomerMeta(prev => ({ ...prev, [phone]: updated }))
-    fetch('/api/customer_meta', {
+    apiFetch('/api/customer_meta', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phone, tags, notes: current.notes || '', bizType: current.bizType || '' }),
     }).catch(() => {})
@@ -927,7 +943,7 @@ function MainApp({ currentUser, onLogout }) {
     const current = customerMeta[phone] || { tags: [], notes: '', bizType: '' }
     const updated = { ...current, notes }
     setCustomerMeta(prev => ({ ...prev, [phone]: updated }))
-    await fetch('/api/customer_meta', {
+    await apiFetch('/api/customer_meta', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phone, tags: current.tags || [], notes, bizType: current.bizType || '' }),
     }).catch(() => {})
@@ -938,7 +954,7 @@ function MainApp({ currentUser, onLogout }) {
     const current = customerMeta[phone] || { tags: [], notes: '', bizType: '' }
     const updated = { ...current, bizType }
     setCustomerMeta(prev => ({ ...prev, [phone]: updated }))
-    fetch('/api/customer_meta', {
+    apiFetch('/api/customer_meta', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phone, tags: current.tags || [], notes: current.notes || '', bizType }),
     }).catch(() => {})
@@ -951,7 +967,7 @@ function MainApp({ currentUser, onLogout }) {
       ? { ...editingTpl, ...tplForm }
       : { ...tplForm, id: 'tpl_' + Date.now() }
     try {
-      const resp = await fetch('/api/templates', {
+      const resp = await apiFetch('/api/templates', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(tpl),
       })
@@ -967,7 +983,7 @@ function MainApp({ currentUser, onLogout }) {
 
   async function deleteTpl(id) {
     try {
-      const resp = await fetch(`/api/templates?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
+      const resp = await apiFetch(`/api/templates?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
       const data = await resp.json()
       if (data.templates) setTemplates(data.templates)
       else setTemplates(prev => prev.filter(t => t.id !== id))
@@ -981,7 +997,7 @@ function MainApp({ currentUser, onLogout }) {
     setNewContactErr('')
     setNewContactStatus('sending')
     try {
-      const resp = await fetch('/api/new_contact', {
+      const resp = await apiFetch('/api/new_contact', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newContactForm),
       })
@@ -1042,7 +1058,7 @@ function MainApp({ currentUser, onLogout }) {
     setSendErrMsg('')
     setSendStatus('sending')
     try {
-      const resp = await fetch('/api/send_message', {
+      const resp = await apiFetch('/api/send_message', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(sendForm),
@@ -1069,7 +1085,7 @@ function MainApp({ currentUser, onLogout }) {
     setAiReplyStatus(null)
     setAiTaskId(null)
     try {
-      const resp = await fetch('/api/ai_reply', {
+      const resp = await apiFetch('/api/ai_reply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1107,7 +1123,7 @@ function MainApp({ currentUser, onLogout }) {
 
     try {
       // 1. 发送消息到 runtime
-      const sendResp = await fetch('/api/send_message', {
+      const sendResp = await apiFetch('/api/send_message', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1122,7 +1138,7 @@ function MainApp({ currentUser, onLogout }) {
 
       // 2. 回传闭环（记录人类决策到经验库）
       if (aiTaskId) {
-        await fetch('/api/approve_reply', {
+        await apiFetch('/api/approve_reply', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1150,7 +1166,7 @@ function MainApp({ currentUser, onLogout }) {
   // ── 忽略AI建议（记录到经验库：未采纳）──
   async function handleIgnoreAiReply() {
     if (aiTaskId) {
-      await fetch('/api/approve_reply', {
+      await apiFetch('/api/approve_reply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1965,7 +1981,7 @@ function ReactivationPanel({
 
   // 加载已保存的结果
   useEffect(() => {
-    fetch('/api/reactivation/list')
+    apiFetch('/api/reactivation/list')
       .then(r => r.ok ? r.json() : null)
       .then(data => { if (data?.results?.length) setResults(data.results) })
       .catch(() => {})
@@ -1994,7 +2010,7 @@ function ReactivationPanel({
     setProgress({ current: 0, total: files.length })
 
     try {
-      const resp = await fetch('/api/reactivation/analyze', {
+      const resp = await apiFetch('/api/reactivation/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ files: fileObjects, my_name_hint: myName }),
@@ -2026,7 +2042,7 @@ function ReactivationPanel({
   }
 
   async function handleUpdateStatus(id, status) {
-    await fetch('/api/reactivation/update_status', {
+    await apiFetch('/api/reactivation/update_status', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, status }),
@@ -2355,7 +2371,7 @@ function AllCustomersPanel({ customers, selectedId, setSelectedId, loading }) {
     setTranslating(true)
     try {
       const texts = cust.messages.map(m => m.text || '')
-      const res = await fetch('/api/translate', {
+      const res = await apiFetch('/api/translate', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ texts }),
       })
@@ -2488,7 +2504,7 @@ function AllCustomersPanel({ customers, selectedId, setSelectedId, loading }) {
                           onClick={async () => {
                             setSendStatus(p => ({ ...p, [selected.id]: 'sending' }))
                             try {
-                              const res = await fetch('/api/send_message', {
+                              const res = await apiFetch('/api/send_message', {
                                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({
                                   phone: selected.phone,

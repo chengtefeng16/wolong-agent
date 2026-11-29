@@ -17,6 +17,10 @@
   POST /api/sync            - 手动触发 runtime 数据同步到 H5
   GET  /api/customers       - 返回 WhatsApp 客户列表（直接读 runtime view）
 
+鉴权：除 /api/status（健康检查）、/api/login 与 /webhook 外，所有 /api/* 请求
+需带 X-Muse-Key 请求头（或 Authorization: Bearer），key 取自环境变量 MUSE_API_KEY。
+未配置 MUSE_API_KEY 时受保护接口返回 503，不回退到无鉴权开放。
+
 启动方式：
   python3 scripts/api_server.py
   python3 scripts/api_server.py --port 8765
@@ -34,6 +38,7 @@ H5 前端通过 Vite proxy 转发到本服务（需配置 vite.config.js）
 
 from __future__ import annotations
 
+import hmac
 import json
 import sys
 import time
@@ -65,6 +70,11 @@ WHATSAPP_ACCESS_TOKEN   = os.getenv("WHATSAPP_ACCESS_TOKEN",   "")   # 有值 �
 WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "1116512831537320")
 WHATSAPP_API_VERSION    = os.getenv("WHATSAPP_API_VERSION",    "v19.0")
 WA_MODE = "real" if WHATSAPP_ACCESS_TOKEN else "mock"          # 显示在 /api/status
+
+# ── Muse 接入鉴权（API Key，全部走环境变量，不写死）──
+# 部署时在 Railway 环境变量里设置 MUSE_API_KEY（openssl rand -hex 32 生成）。
+# 未配置时所有受保护接口直接返回 503，绝不回退到无鉴权开放。
+MUSE_API_KEY = os.getenv("MUSE_API_KEY", "")
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -971,6 +981,9 @@ def handle_login(body: dict) -> dict:
         if user.get("username") == username and user.get("password") == password:
             return {
                 "success": True,
+                # 登录成功后把 Muse API Key 下发给前端（存 sessionStorage 供后续 /api/* 调用带上）。
+                # 登录失败不返回 key。
+                "api_key": MUSE_API_KEY,
                 "user": {
                     "username": user["username"],
                     "display_name": user.get("display_name", username),
@@ -1142,7 +1155,7 @@ class WolongAPIHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Muse-Key, Authorization")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1150,8 +1163,25 @@ class WolongAPIHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Muse-Key, Authorization")
         self.end_headers()
+
+    def _require_muse_key(self) -> bool:
+        """校验 Muse API Key（X-Muse-Key 请求头，或 Authorization: Bearer <key>）。
+        校验通过返回 True；否则已发送错误响应并返回 False。
+        未配置 MUSE_API_KEY 时 fail closed 返回 503，绝不放行。"""
+        if not MUSE_API_KEY:
+            self._send_json({"success": False, "error": "MUSE_API_KEY 未配置：请先在 Railway 环境变量中设置"}, 503)
+            return False
+        provided = (self.headers.get("X-Muse-Key") or "").strip()
+        if not provided:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+        if not provided or not hmac.compare_digest(provided, MUSE_API_KEY):
+            self._send_json({"success": False, "error": "未授权：请提供有效的 X-Muse-Key"}, 401)
+            return False
+        return True
 
     def _send_plain(self, text: str, status: int = 200):
         body = text.encode("utf-8")
@@ -1197,6 +1227,12 @@ class WolongAPIHandler(BaseHTTPRequestHandler):
                 print(f"[Webhook] 验证失败: mode={mode}, token={token}")
                 self._send_plain("Verification failed", 403)
             return
+
+        # ── /api/* 鉴权（Muse API Key）──
+        # 例外：/api/status 为健康检查，保持开放；/webhook 不走 /api/，已在上方处理。
+        if path.startswith("/api/") and path != "/api/status":
+            if not self._require_muse_key():
+                return
 
         if path == "/api/admin/update_webhook":
             import urllib.request, ssl, json as _j, urllib.parse as _p
@@ -1418,6 +1454,10 @@ class WolongAPIHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         flat_params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        # ── /api/* 鉴权（Muse API Key）──
+        if path.startswith("/api/"):
+            if not self._require_muse_key():
+                return
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -1439,6 +1479,12 @@ class WolongAPIHandler(BaseHTTPRequestHandler):
             body = json.loads(raw_body.decode("utf-8"))
         except Exception:
             body = {}
+
+        # ── /api/* 鉴权（Muse API Key），/api/login 除外 ──
+        # /webhook 不走 /api/，保持开放供 Meta 调用。
+        if path.startswith("/api/") and path != "/api/login":
+            if not self._require_muse_key():
+                return
 
         # ── WhatsApp Webhook 消息接收 ──
         if path == "/webhook":
